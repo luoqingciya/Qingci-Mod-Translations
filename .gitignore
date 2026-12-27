@@ -1,0 +1,5 @@
+/dist/
+/dist-notes.md
+/published/
+__pycache__/
+*.py[cod]

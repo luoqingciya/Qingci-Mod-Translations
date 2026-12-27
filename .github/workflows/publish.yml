@@ -1,0 +1,69 @@
+name: Translations
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - run: python3 -m unittest discover -s tests -v
+      - run: python3 scripts/build.py 2000.01.01.1
+
+  publish:
+    needs: validate
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    concurrency:
+      group: publish-translations
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Build and publish a versioned data bundle
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Re-running the same workflow must not invent a new release after midnight.
+          day=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --jq '.created_at[0:10]' | tr - .)
+          version="$day.$GITHUB_RUN_NUMBER"
+          tag="v$version"
+          python3 scripts/build.py "$version" | tee dist-notes.md
+          if gh release view "$tag" --json tagName >/dev/null 2>&1; then
+            gh release download "$tag" --dir published
+            cmp dist/manifest.json published/manifest.json
+            cmp dist/translations.json published/translations.json
+            echo "$tag already published and verified"
+            exit 0
+          fi
+          # Another run may have published while this one was in the queue.
+          head=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)
+          if [[ "$head" != "$GITHUB_SHA" ]]; then
+            echo "Superseded by $head. Only the current main branch can publish."
+            exit 0
+          fi
+          previous=$(git describe --tags --abbrev=0 --match 'v[0-9]*' HEAD 2>/dev/null || true)
+          if [[ "$GITHUB_EVENT_NAME" == push && -n "$previous" ]] &&
+            git diff --quiet "$previous" HEAD -- data/ scripts/ .github/workflows/publish.yml; then
+            echo "No data or publisher changes since $previous"
+            exit 0
+          fi
+          gh release create "$tag" dist/manifest.json dist/translations.json \
+            --target "$GITHUB_SHA" --latest --title "清辞模组译名 $version" \
+            --notes-file dist-notes.md
